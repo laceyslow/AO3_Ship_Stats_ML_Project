@@ -1,0 +1,443 @@
+---
+title: "finalprojectsolutions"
+output: html_document
+date: "2026-12-01"
+---
+
+# CPSC 540 Final Project - Ao3 Ship Stats
+
+```{r}
+# Load packages
+
+library(tidyverse)
+library(brms)
+
+library(lubridate)
+
+library(tibble)
+
+library(bayesplot)
+library(posterior)
+library(dagitty)
+library(ggdag)
+library(dplyr)
+library(ggplot2)
+
+library(glmmTMB)
+library(DHARMa)
+library(emmeans)
+library(broom.mixed)
+library(performance)
+
+library(janitor)
+library(gratia)
+
+library(splines)
+
+library(MASS)
+library(mgcv)
+
+```
+
+```{r}
+
+# Exploratory data analysis
+
+ao3 <- read.csv("Ao3ShipStatsDataset.csv")
+ao3 <- janitor::clean_names(ao3) # remove awkward naming conventions
+
+names(ao3)
+
+# examine dataset
+head(ao3)
+glimpse(ao3)
+summary(ao3)
+
+# only use most recent snapshot for Q1
+latest_data <- ao3 %>%
+  dplyr::select(
+    Pairing = `pairing`,
+    Fandom = `fandom`,
+    Type = `type`,
+    works = `x21_jul_2026`
+  )
+
+# get rid of N/A entries -- can't assume N/A = 0!!
+latest_data <- latest_data %>%
+  filter(!is.na(works))
+
+# convert categorical vars into factors
+latest_data <- latest_data %>%
+  mutate(
+    Type = factor(Type),
+    Fandom = factor(Fandom)
+  )
+
+# sanity check!!
+dim(latest_data)
+summary(latest_data)
+
+# get counts of each pairing type
+type_counts <- latest_data %>%
+  count(Type) %>%
+  mutate(
+    percentage = n / sum(n) * 100
+  )
+
+print(type_counts)
+
+# histogram visualization
+ggplot(type_counts,
+       aes(x = reorder(Type, -n), y = n)) +
+  geom_col(fill = "steelblue") +
+  labs(
+    title = "Distribution of AO3 Ships by Pairing Type",
+    x = "Pairing Type",
+    y = "Number of Ships"
+  ) +
+  theme_minimal()
+
+# box & whisker visualization
+ggplot(latest_data,
+       aes(x = Type, y = works)) +
+  geom_boxplot(
+    fill = "lightblue",
+    outlier.alpha = 0.2
+  ) +
+  scale_y_log10() + # log scale makes it easier to compare counts w/ wildly different maximums
+  labs(
+    title = "Ship Popularity by Pairing Type",
+    x = "Pairing Type",
+    y = "Number of Works (Log Scale)"
+  ) +
+  theme_minimal()
+
+```
+
+## Question 1
+
+### How does the type of ship relate to the popularity of the ship and how does this relationship change across fandoms?
+
+```{r}
+
+# check if the data is overdispersed
+#   if yes -> use neg binomial dist
+#   if no -> use Poisson dist
+# Calculate mean and variance
+mean_works <- mean(latest_data$works)
+variance_works <- var(latest_data$works)
+
+cat("Mean:", mean_works, "\n")
+cat("Variance:", variance_works, "\n")
+cat("Variance / Mean:", variance_works / mean_works, "\n")
+# this data is so ridiculously overdispersed it's actually insane
+
+# Check the number of observations per interaction
+model_data <- as_tibble(model_data)
+
+model_data %>%
+  count(Fandom, Type) %>%
+  arrange(Fandom, Type) %>%
+  print(n = 100)
+
+# only using four most common pairing types
+model_data <- latest_data %>%
+  filter(Type %in% c("M/M", "F/M", "F/F", "Gen"))
+
+# identify fandoms with sufficient observations
+# is this TOO restrictive?
+eligible_fandoms <- model_data %>%
+  group_by(Fandom) %>%
+  summarise(
+    n_ships = n(),
+    n_types = n_distinct(Type),
+    .groups = "drop"
+  ) %>%
+  filter(
+    n_ships >= 2,   # at least 2 pairings exhibited in the fandom
+    n_types >= 2    # at least 2 types exhibited in the fandom
+  ) %>%
+  pull(Fandom)
+
+# create final modeling dataset
+model_data <- model_data %>%
+  filter(Fandom %in% eligible_fandoms) %>%
+  mutate(
+    Type = relevel(factor(Type), ref = "F/M"), # use F/M as reference category
+    Fandom = droplevels(Fandom)
+  )
+
+# check sample size
+nrow(model_data)
+nlevels(model_data$Fandom)
+
+# examine type dist
+model_data %>%
+  count(Type)
+
+model_data$excess <- model_data$works - 250
+model_data$log_excess <- log(model_data$excess)
+hist(model_data$log_excess, breaks = 60)
+
+# does type effect vary across fandoms?
+# this is the final model i SWEAR
+# NO MORE AFTER THIS
+m_shift <- glmmTMB(log_excess ~ Type + diag(1 + Type | Fandom),
+                   family = t_family,
+                   dispformula = ~Type,
+                   data = model_data)
+
+summary(m_shift)
+diagnose(m_shift)
+
+sim <- simulateResiduals(
+  fittedModel = m_shift,
+  n = 1000
+)
+
+# Diagnostic plots
+plot(sim)
+
+# Test for dispersion
+testDispersion(sim)
+
+# Test for zero inflation
+testZeroInflation(sim)
+
+# Test for uniformity
+testUniformity(sim)
+
+```
+
+```{r}
+
+# Tests
+# omnibus test that type predicts popularity
+# this test answers if type is related to popularity
+car::Anova(m_shift, component = "cond", type = "II")   # Wald chi-squared test, 3 degrees of freedom
+
+# tukey adjusted pairwise contrasts between all four types
+emm <- emmeans(m_shift, ~ Type, component = "cond", tran = "log")
+summary(pairs(emm, adjust = "tukey"), type = "response")
+
+# LRT for random slopes vs. random intercept only
+# does the Type–popularity relationship change across fandoms?
+m_int <- glmmTMB(log_excess ~ Type + (1 | Fandom),
+                 family = t_family,
+                 dispformula = ~ Type,
+                 data = model_data)
+anova(m_int, m_shift)    # halve the p-value for the boundary
+
+```
+
+```{r}
+
+# MAKE PRETTY PLOT
+
+# 15 fandoms with the most ships
+top_fandoms <- model_data %>%
+  count(Fandom, sort = TRUE) %>%
+  slice_head(n = 15) %>%
+  pull(Fandom)
+
+# Only the Fandom x Type combinations that actually exist in the data
+# (this replaces the old !is.na(response) filter)
+pred_grid <- model_data %>%
+  filter(Fandom %in% top_fandoms) %>%
+  distinct(Fandom, Type)
+
+# Fandom-specific predictions: fixed effects + that fandom's random effects,
+# on the log_excess scale
+pred <- predict(m_shift, newdata = pred_grid,
+                type = "link", se.fit = TRUE, re.form = NULL)
+
+# back-transform: +250 puts the floor back
+interaction_df <- pred_grid %>%
+  mutate(
+    fit = pred$fit,
+    se = pred$se.fit,
+    response = exp(fit) + 250,
+    asymp.LCL = exp(fit - 1.96 * se) + 250,
+    asymp.UCL = exp(fit + 1.96 * se) + 250
+  )
+
+ggplot(interaction_df,
+       aes(x = Type, y = response, color = Type, group = Type)) +
+  geom_point(size = 2.5) +
+  geom_errorbar(aes(ymin = asymp.LCL, ymax = asymp.UCL), width = 0.2) +
+  facet_wrap(~ Fandom, scales = "free_y") +
+  scale_y_log10() +
+  labs(
+    title = "Ship Popularity by Pairing Type Across Fandoms",
+    subtitle = "Mixed model with t-distributed errors; fandom-specific estimates",
+    x = "Pairing Type",
+    y = "Predicted Median Number of Works (Log Scale)",
+    color = "Pairing Type"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+```
+
+## Question 2
+
+### How does the pairing type relate to the proportional growth of ship popularity over time, and do different pairing types exhibit linear or nonlinear growth patterns?
+
+```{r}
+
+# prep data
+growth_data <- growth_data %>%
+  filter(year >= 2015) %>%
+  filter(works > 0) %>%
+  mutate(
+    log_works = log(works),
+
+    # center year around middle year
+    year_centered = year - mean(year),
+
+    # remove unnecessary factor levels
+    Type = factor(Type, levels = c("F/M", "F/F", "Gen", "M/M")),
+    ShipID = droplevels(ShipID),
+    Fandom = droplevels(Fandom)
+  )
+
+growth_data %>%
+  count(snapshot) %>%
+  arrange(snapshot)
+
+range(growth_data$date)
+
+# Use F/M as the ref category to be consistent with Q1
+growth_data$Type <- relevel(growth_data$Type, ref = "F/M")
+
+# LINEAR MIXED-EFFECTS MODEL
+linear_model <- glmmTMB(
+  log_works ~ Type * year_centered +
+    (1 | ShipID) +
+    (1 | Fandom),
+  family = t_family(),
+  data = growth_data
+)
+
+summary(linear_model)
+
+# nonlinear model w dispersion
+nonlinear_model <- glmmTMB(
+  log_works ~ Type * splines::ns(year_centered, df = 4) +
+    (1 | ShipID) + (1 | Fandom),
+  dispformula = ~ splines::ns(year_centered, df = 3),
+  data = growth_data
+)
+
+summary(nonlinear_model)
+
+
+# Compare model fit
+AIC(linear_model, nonlinear_model) # this actually isn't super reliable LOL just ignore this
+
+# Likelihood ratio test - LRT
+anova(linear_model, nonlinear_model)
+
+AIC(nonlinear_model)
+
+# create prediction dataset
+prediction_data <- expand_grid(
+  Type = levels(growth_data$Type),
+  year_centered = seq(
+    min(growth_data$year_centered),
+    max(growth_data$year_centered),
+    length.out = 100
+  )
+)
+
+# predict from linear model
+linear_predictions <- predict(
+  linear_model,
+  newdata = prediction_data,
+  type = "response",
+  re.form = NA,
+  se.fit = TRUE
+)
+
+prediction_data$linear_fit <- linear_predictions$fit
+prediction_data$linear_lower <- linear_predictions$fit -
+  1.96 * linear_predictions$se.fit
+prediction_data$linear_upper <- linear_predictions$fit +
+  1.96 * linear_predictions$se.fit
+
+# Predict from nonlinear model
+nonlinear_predictions <- predict(
+  nonlinear_model,
+  newdata = prediction_data,
+  type = "response",
+  re.form = NA,
+  se.fit = TRUE
+)
+
+prediction_data$nonlinear_fit <- nonlinear_predictions$fit
+prediction_data$nonlinear_lower <- nonlinear_predictions$fit -
+  1.96 * nonlinear_predictions$se.fit
+prediction_data$nonlinear_upper <- nonlinear_predictions$fit +
+  1.96 * nonlinear_predictions$se.fit
+
+# convert centered years back to calendar years
+prediction_data <- prediction_data %>%
+  mutate(
+    calendar_year = prediction_data$year_centered +
+      mean(growth_data$year)
+  )
+
+# PLOT LINEAR MODEL
+ggplot(prediction_data,
+       aes(x = calendar_year, y = exp(linear_fit), color = Type)) +
+  geom_line(linewidth = 1) +
+  labs(
+    title = "Linear Proportional Popularity Growth",
+    subtitle = "Predicted geometric-scale popularity by pairing type",
+    x = "Year",
+    y = "Predicted number of works",
+    color = "Pairing type"
+  ) +
+  theme_minimal()
+
+# PLOT NONLINEAR MODEL
+ggplot(prediction_data,
+       aes(x = calendar_year, y = exp(nonlinear_fit),
+           color = Type, fill = Type)) +
+  geom_ribbon(
+    aes(
+      ymin = exp(nonlinear_lower),
+      ymax = exp(nonlinear_upper)
+    ),
+    alpha = 0.15,
+    color = NA
+  ) +
+  geom_line(linewidth = 1) +
+  labs(
+    title = "Nonlinear Proportional Popularity Growth",
+    subtitle = "Spline-based predicted popularity by pairing type",
+    x = "Year",
+    y = "Predicted number of works",
+    color = "Pairing type",
+    fill = "Pairing type"
+  ) +
+  theme_minimal()
+
+# Check convergence
+linear_model$fit$convergence
+nonlinear_model$fit$convergence
+
+# Residual plots
+plot(
+  fitted(nonlinear_model),
+  residuals(nonlinear_model)
+)
+
+
+
+```
+
+
+
